@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SHARED_SKILLS_DIR="${WORKSPACE_ROOT}/lib/skills"
+PERSONAL_SKILLS_DIR="${WORKSPACE_ROOT}/personal/skills"
+
+MOUNT_DIRS=(
+  ".agents/skills"
+  ".claude/skills"
+  ".gemini/skills"
+)
+
+DRY_RUN=0
+FORCE=0
+
+usage() {
+  cat <<'EOF'
+Usage: bin/sync-skills [options]
+
+Synchronize per-skill symlinks from lib/skills/ (shared) and personal/skills/
+(local, untracked) into .agents/skills/, .claude/skills/, and .gemini/skills/.
+Personal skills override shared skills with the same directory name, and stale
+managed symlinks are pruned automatically.
+
+Options:
+  --dry-run   Show planned actions without modifying the filesystem
+  --force     Replace conflicting unmanaged files or directories in mount dirs
+  -h, --help  Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+created_links=0
+updated_links=0
+pruned_links=0
+skipped_links=0
+
+is_windows() {
+  case "$(uname -s)" in
+    CYGWIN*|MINGW*|MSYS*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_win_compare() {
+  local p="$1"
+  p="${p#\\??\\}"
+  p="${p#\\\\?\\}"
+  p="${p//\\//}"
+  p="${p%/}"
+  printf '%s' "${p}" | tr '[:upper:]' '[:lower:]'
+}
+
+win_get_link_target() {
+  local win_path="$1"
+  TARGET_PATH="${win_path}" powershell.exe -NoProfile -NonInteractive -Command \
+    '$i = Get-Item -LiteralPath $env:TARGET_PATH -Force -ErrorAction SilentlyContinue; if ($i -and $i.LinkType) { $i.Target | Select-Object -First 1 }' \
+    2>/dev/null | tr -d '\r'
+}
+
+win_create_junction() {
+  local link_win="$1"
+  local target_win="$2"
+  LINK_PATH="${link_win}" TARGET_PATH="${target_win}" powershell.exe -NoProfile -NonInteractive -Command \
+    'New-Item -ItemType Junction -Path $env:LINK_PATH -Target $env:TARGET_PATH | Out-Null' \
+    >/dev/null
+}
+
+win_remove_link() {
+  local link_win="$1"
+  LINK_PATH="${link_win}" powershell.exe -NoProfile -NonInteractive -Command \
+    '$i = Get-Item -LiteralPath $env:LINK_PATH -Force -ErrorAction SilentlyContinue; if (-not $i) { exit 0 }; if ($i.PSIsContainer) { [System.IO.Directory]::Delete($env:LINK_PATH, $false) } else { [System.IO.File]::Delete($env:LINK_PATH) }' \
+    >/dev/null
+}
+
+is_managed_target() {
+  local target="$1"
+  if [[ "${target}" == "../../lib/skills/"* || "${target}" == "../../personal/skills/"* ]]; then
+    return 0
+  fi
+  if is_windows; then
+    local norm_target norm_shared norm_personal
+    norm_target="$(normalize_win_compare "${target}")"
+    norm_shared="$(normalize_win_compare "$(cygpath -w "${SHARED_SKILLS_DIR}")")"
+    norm_personal="$(normalize_win_compare "$(cygpath -w "${PERSONAL_SKILLS_DIR}")")"
+    if [[ "${norm_target}" == "${norm_shared}/"* || "${norm_target}" == "${norm_personal}/"* ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+has_valid_skill() {
+  local base_dir="$1"
+  local name="$2"
+  [[ -f "${base_dir}/${name}/SKILL.md" ]]
+}
+
+sync_one_link() {
+  local mount_rel="$1"
+  local name="$2"
+  local target="$3"
+  local target_abs="$4"
+  local mount_abs="${WORKSPACE_ROOT}/${mount_rel}"
+  local link_path="${mount_abs}/${name}"
+  local link_rel="${mount_rel}/${name}"
+
+  if is_windows; then
+    local link_win target_win current_target=""
+    link_win="$(cygpath -w "${link_path}")"
+    target_win="$(cygpath -w "${target_abs}")"
+
+    if [[ -e "${link_path}" || -L "${link_path}" ]]; then
+      current_target="$(win_get_link_target "${link_win}" || true)"
+    fi
+
+    if [[ -n "${current_target}" ]]; then
+      local norm_current norm_desired
+      norm_current="$(normalize_win_compare "${current_target}")"
+      norm_desired="$(normalize_win_compare "${target_win}")"
+      if [[ "${norm_current}" == "${norm_desired}" ]]; then
+        skipped_links=$((skipped_links + 1))
+        return
+      fi
+
+      if is_managed_target "${current_target}" || [[ "${FORCE}" -eq 1 ]]; then
+        if [[ "${DRY_RUN}" -eq 1 ]]; then
+          echo "[dry-run] junction ${link_rel} -> ${target}"
+        else
+          win_remove_link "${link_win}"
+          win_create_junction "${link_win}" "${target_win}"
+          echo "updated link: ${link_rel} -> ${target}"
+        fi
+        updated_links=$((updated_links + 1))
+        return
+      fi
+
+      echo "skipped link: ${link_rel} (unmanaged link exists; pass --force to replace)"
+      skipped_links=$((skipped_links + 1))
+      return
+    fi
+
+    if [[ -e "${link_path}" ]]; then
+      if [[ "${FORCE}" -eq 0 ]]; then
+        echo "skipped link: ${link_rel} (unmanaged path exists; pass --force to replace)"
+        skipped_links=$((skipped_links + 1))
+        return
+      fi
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run] rm -rf ${link_rel} && junction ${link_rel} -> ${target}"
+      else
+        rm -rf "${link_path}"
+        win_create_junction "${link_win}" "${target_win}"
+        echo "updated link: ${link_rel} -> ${target}"
+      fi
+      updated_links=$((updated_links + 1))
+      return
+    fi
+
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      if [[ ! -d "${mount_abs}" ]]; then
+        echo "[dry-run] mkdir -p ${mount_rel}"
+      fi
+      echo "[dry-run] junction ${link_rel} -> ${target}"
+    else
+      mkdir -p "${mount_abs}"
+      win_create_junction "${link_win}" "${target_win}"
+      echo "created link: ${link_rel} -> ${target}"
+    fi
+    created_links=$((created_links + 1))
+    return
+  fi
+
+  if [[ -L "${link_path}" ]]; then
+    local current_target
+    current_target="$(readlink "${link_path}")"
+    if [[ "${current_target}" == "${target}" ]]; then
+      skipped_links=$((skipped_links + 1))
+      return
+    fi
+
+    # Managed links automatically follow source transitions (e.g. personal override added or removed).
+    if is_managed_target "${current_target}" || [[ "${FORCE}" -eq 1 ]]; then
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        echo "[dry-run] ln -sfn ${target} ${link_rel}"
+      else
+        ln -sfn "${target}" "${link_path}"
+        echo "updated link: ${link_rel} -> ${target}"
+      fi
+      updated_links=$((updated_links + 1))
+      return
+    fi
+
+    echo "skipped link: ${link_rel} (unmanaged symlink exists; pass --force to replace)"
+    skipped_links=$((skipped_links + 1))
+    return
+  fi
+
+  if [[ -e "${link_path}" ]]; then
+    if [[ "${FORCE}" -eq 0 ]]; then
+      echo "skipped link: ${link_rel} (unmanaged path exists; pass --force to replace)"
+      skipped_links=$((skipped_links + 1))
+      return
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] rm -rf ${link_rel} && ln -s ${target} ${link_rel}"
+    else
+      rm -rf "${link_path}"
+      ln -s "${target}" "${link_path}"
+      echo "updated link: ${link_rel} -> ${target}"
+    fi
+    updated_links=$((updated_links + 1))
+    return
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ ! -d "${mount_abs}" ]]; then
+      echo "[dry-run] mkdir -p ${mount_rel}"
+    fi
+    echo "[dry-run] ln -s ${target} ${link_rel}"
+  else
+    mkdir -p "${mount_abs}"
+    ln -s "${target}" "${link_path}"
+    echo "created link: ${link_rel} -> ${target}"
+  fi
+  created_links=$((created_links + 1))
+}
+
+link_skill_across_mounts() {
+  local name="$1"
+  local target="$2"
+  local target_abs="$3"
+  local mount_rel
+  for mount_rel in "${MOUNT_DIRS[@]}"; do
+    sync_one_link "${mount_rel}" "${name}" "${target}" "${target_abs}"
+  done
+}
+
+if [[ -d "${SHARED_SKILLS_DIR}" ]]; then
+  for skill_dir in "${SHARED_SKILLS_DIR}"/*; do
+    [[ -d "${skill_dir}" ]] || continue
+    skill_name="$(basename -- "${skill_dir}")"
+    has_valid_skill "${SHARED_SKILLS_DIR}" "${skill_name}" || continue
+    if has_valid_skill "${PERSONAL_SKILLS_DIR}" "${skill_name}"; then
+      continue
+    fi
+    link_skill_across_mounts "${skill_name}" "../../lib/skills/${skill_name}" "${SHARED_SKILLS_DIR}/${skill_name}"
+  done
+fi
+
+if [[ -d "${PERSONAL_SKILLS_DIR}" ]]; then
+  for skill_dir in "${PERSONAL_SKILLS_DIR}"/*; do
+    [[ -d "${skill_dir}" ]] || continue
+    skill_name="$(basename -- "${skill_dir}")"
+    has_valid_skill "${PERSONAL_SKILLS_DIR}" "${skill_name}" || continue
+    if has_valid_skill "${SHARED_SKILLS_DIR}" "${skill_name}"; then
+      echo "override:     ${skill_name} (personal/skills overrides lib/skills)"
+    fi
+    link_skill_across_mounts "${skill_name}" "../../personal/skills/${skill_name}" "${PERSONAL_SKILLS_DIR}/${skill_name}"
+  done
+fi
+
+for mount_rel in "${MOUNT_DIRS[@]}"; do
+  mount_abs="${WORKSPACE_ROOT}/${mount_rel}"
+  [[ -d "${mount_abs}" ]] || continue
+  for entry in "${mount_abs}"/*; do
+    if is_windows; then
+      entry_win="$(cygpath -w "${entry}")"
+      current_target="$(win_get_link_target "${entry_win}" || true)"
+      [[ -n "${current_target}" ]] || continue
+    else
+      [[ -L "${entry}" ]] || continue
+      current_target="$(readlink "${entry}")"
+    fi
+    is_managed_target "${current_target}" || continue
+    entry_name="$(basename -- "${entry}")"
+    if has_valid_skill "${PERSONAL_SKILLS_DIR}" "${entry_name}" || has_valid_skill "${SHARED_SKILLS_DIR}" "${entry_name}"; then
+      continue
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] rm ${mount_rel}/${entry_name}"
+    else
+      if is_windows; then
+        win_remove_link "${entry_win}"
+      else
+        rm -f "${entry}"
+      fi
+      echo "pruned link:  ${mount_rel}/${entry_name}"
+    fi
+    pruned_links=$((pruned_links + 1))
+  done
+done
+
+echo "Skills sync summary: ${created_links} created, ${updated_links} updated, ${pruned_links} pruned, ${skipped_links} skipped."

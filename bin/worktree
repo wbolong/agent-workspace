@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+is_windows() {
+  case "$(uname -s)" in
+    CYGWIN*|MINGW*|MSYS*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_abs_path() {
+  local p="$1"
+  if [[ "${p}" == /* ]]; then
+    return 0
+  fi
+  if is_windows && [[ "${p}" =~ ^[A-Za-z]:[/\\] ]]; then
+    return 0
+  fi
+  return 1
+}
+
+normalize_path() {
+  local p="$1"
+  if is_windows; then
+    p="$(cygpath -m "${p}")"
+    if [[ ! "${p}" =~ ^[A-Za-z]:/$ ]]; then
+      p="${p%/}"
+    fi
+    if [[ "${p}" =~ ^([a-z]):(.*)$ ]]; then
+      local drive
+      drive="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')"
+      p="${drive}:${BASH_REMATCH[2]}"
+    fi
+  fi
+  printf '%s\n' "${p}"
+}
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(normalize_path "$(cd -- "${SCRIPT_DIR}/.." && pwd)")"
+WORK_DIR="${WORKSPACE_ROOT}/work"
+WORKTREES_DIR="${WORK_DIR}/git-worktrees"
+
+usage() {
+  cat <<'EOF'
+Usage: bin/worktree <command> [options] [args...]
+
+Manage Git worktrees under work/git-worktrees/<host>/<namespace>/<repo>/<slug>
+while keeping primary clones under work/<host>/<namespace>/<repo> clean.
+
+Commands:
+  create [options] <repo-path> <branch>
+      Create a new Git worktree for <branch> from a primary clone under work/.
+      Options:
+        --base <ref>     Base commit, branch, or tag for a new branch
+        --slug <name>    Override directory slug derived from <branch>
+        --no-fetch       Skip git fetch --prune before creating the worktree
+        --dry-run        Print planned actions without modifying the filesystem
+
+  list [options] [repo-path]
+      List linked Git worktrees for one repository or all repositories in work/.
+      Options:
+        --no-prune       Skip automatic git worktree prune before listing
+
+  remove [options] <worktree-path>
+      Remove a worktree under work/git-worktrees/ and prune empty parent dirs.
+      Options:
+        --force          Force removal even if the worktree has local changes
+        --delete-branch  Delete the checked-out local branch after removal
+        --dry-run        Print planned actions without modifying the filesystem
+
+  prune [options] [repo-path]
+      Prune stale worktree metadata for one repository or all repositories.
+      Options:
+        --dry-run        Show stale metadata that would be pruned
+
+  -h, --help             Show this help message
+
+Examples:
+  bin/worktree create work/github.com/org/repo feat/add-metrics
+  bin/worktree create work/github.com/org/repo fix/login --base origin/main
+  bin/worktree list
+  bin/worktree remove work/git-worktrees/github.com/org/repo/feat-add-metrics
+  bin/worktree prune
+EOF
+}
+
+require_git() {
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Error: git is not installed. Run ./bin/check-env for setup instructions." >&2
+    exit 1
+  fi
+}
+
+resolve_existing_dir() {
+  local raw="$1"
+  if [[ -d "${raw}" ]]; then
+    normalize_path "$(cd -- "${raw}" && pwd -P)"
+    return 0
+  fi
+  if ! is_abs_path "${raw}" && [[ -d "${WORKSPACE_ROOT}/${raw}" ]]; then
+    normalize_path "$(cd -- "${WORKSPACE_ROOT}/${raw}" && pwd -P)"
+    return 0
+  fi
+  return 1
+}
+
+resolve_work_dir_phys() {
+  if [[ -d "${WORK_DIR}" ]]; then
+    normalize_path "$(cd -- "${WORK_DIR}" && pwd -P)"
+  else
+    normalize_path "${WORK_DIR}"
+  fi
+}
+
+resolve_primary_repo() {
+  local raw="$1"
+  local work_phys
+  work_phys="$(resolve_work_dir_phys)"
+  local worktrees_phys="${work_phys}/git-worktrees"
+
+  local repo_abs
+  if ! repo_abs="$(resolve_existing_dir "${raw}")"; then
+    echo "Error: repository path does not exist: ${raw}" >&2
+    return 1
+  fi
+
+  if [[ "${repo_abs}" == "${worktrees_phys}" || "${repo_abs}" == "${worktrees_phys}/"* ]]; then
+    echo "Error: expected a primary clone under work/<host>/<namespace>/<repo>, got a path inside work/git-worktrees/: ${raw}" >&2
+    return 1
+  fi
+
+  if [[ "${repo_abs}" != "${work_phys}/"* ]]; then
+    echo "Error: repository path must be inside work/: ${raw}" >&2
+    return 1
+  fi
+
+  # Primary clones have a .git directory; linked worktrees have a .git file.
+  if [[ ! -d "${repo_abs}/.git" ]]; then
+    echo "Error: not a primary Git clone (missing .git directory): ${raw}" >&2
+    return 1
+  fi
+
+  printf '%s\n' "${repo_abs}"
+}
+
+sanitize_slug() {
+  local raw="$1"
+  local slug
+  slug="$(printf '%s' "${raw}" | tr '/' '-' | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/-+/-/g; s/^[.-]+//; s/[.-]+$//')"
+  if [[ -z "${slug}" || "${slug}" == "." || "${slug}" == ".." ]]; then
+    return 1
+  fi
+  printf '%s\n' "${slug}"
+}
+
+find_primary_repos() {
+  local dir="$1"
+  local worktrees_phys="$2"
+  local child
+  for child in "${dir}"/*; do
+    [[ -d "${child}" ]] || continue
+    [[ "${child}" == "${worktrees_phys}" ]] && continue
+    if [[ -d "${child}/.git" ]]; then
+      printf '%s\n' "${child}"
+    else
+      find_primary_repos "${child}" "${worktrees_phys}"
+    fi
+  done
+}
+
+cleanup_empty_worktree_parents() {
+  local target_dir="$1"
+  local stop_dir="$2"
+  local current="${target_dir}"
+  while [[ "${current}" == "${stop_dir}/"* && "${current}" != "${stop_dir}" ]]; do
+    rmdir "${current}" 2>/dev/null || break
+    current="$(dirname -- "${current}")"
+  done
+}
+
+cmd_create() {
+  local base_ref=""
+  local custom_slug=""
+  local no_fetch=0
+  local dry_run=0
+  local positional=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --base requires an argument" >&2
+          exit 1
+        fi
+        base_ref="$2"
+        shift 2
+        ;;
+      --slug)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: --slug requires an argument" >&2
+          exit 1
+        fi
+        custom_slug="$2"
+        shift 2
+        ;;
+      --no-fetch)
+        no_fetch=1
+        shift
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        echo "Error: unknown option for create: $1" >&2
+        exit 1
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#positional[@]} -ne 2 ]]; then
+    echo "Error: create requires <repo-path> and <branch>" >&2
+    exit 1
+  fi
+
+  local repo_input="${positional[0]}"
+  local branch="${positional[1]}"
+
+  require_git
+
+  if ! git check-ref-format --branch "${branch}" >/dev/null 2>&1; then
+    echo "Error: invalid Git branch name: ${branch}" >&2
+    exit 1
+  fi
+
+  local work_phys
+  work_phys="$(resolve_work_dir_phys)"
+  local repo_abs
+  repo_abs="$(resolve_primary_repo "${repo_input}")"
+  local rel_repo="${repo_abs#"${work_phys}/"}"
+
+  local slug=""
+  if [[ -n "${custom_slug}" ]]; then
+    if [[ "${custom_slug}" == *"/"* || "${custom_slug}" == "." || "${custom_slug}" == ".." || ! "${custom_slug}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      echo "Error: invalid --slug value (use [A-Za-z0-9._-] without slashes): ${custom_slug}" >&2
+      exit 1
+    fi
+    slug="${custom_slug}"
+  else
+    if ! slug="$(sanitize_slug "${branch}")"; then
+      echo "Error: unable to derive a safe directory slug from branch '${branch}'; pass --slug" >&2
+      exit 1
+    fi
+  fi
+
+  local dest_rel="work/git-worktrees/${rel_repo}/${slug}"
+  local dest_abs="${work_phys}/git-worktrees/${rel_repo}/${slug}"
+
+  if [[ -e "${dest_abs}" ]]; then
+    echo "Error: destination already exists: ${dest_rel}" >&2
+    exit 1
+  fi
+
+  if [[ "${dry_run}" -eq 1 ]]; then
+    echo "[dry-run] git -C work/${rel_repo} worktree prune"
+  else
+    git -C "${repo_abs}" worktree prune
+  fi
+
+  local has_remotes=0
+  if [[ -n "$(git -C "${repo_abs}" remote)" ]]; then
+    has_remotes=1
+  fi
+
+  if [[ "${no_fetch}" -eq 0 && "${has_remotes}" -eq 1 ]]; then
+    if [[ "${dry_run}" -eq 1 ]]; then
+      echo "[dry-run] git -C work/${rel_repo} fetch --prune"
+    else
+      git -C "${repo_abs}" fetch --prune
+    fi
+  fi
+
+  local git_cmd=()
+  if git -C "${repo_abs}" show-ref --verify --quiet "refs/heads/${branch}"; then
+    if [[ -n "${base_ref}" ]]; then
+      echo "Error: local branch '${branch}' already exists; omit --base to check it out" >&2
+      exit 1
+    fi
+    git_cmd=(worktree add "${dest_abs}" "${branch}")
+  elif [[ -z "${base_ref}" ]] && git -C "${repo_abs}" show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+    git_cmd=(worktree add --track -b "${branch}" "${dest_abs}" "origin/${branch}")
+  else
+    local start_point=""
+    if [[ -n "${base_ref}" ]]; then
+      if ! git -C "${repo_abs}" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+        echo "Error: base ref not found in work/${rel_repo}: ${base_ref}" >&2
+        exit 1
+      fi
+      start_point="${base_ref}"
+    else
+      start_point="$(git -C "${repo_abs}" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+      if [[ -z "${start_point}" ]]; then
+        if ! git -C "${repo_abs}" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null; then
+          echo "Error: repository has no commits yet: work/${rel_repo}" >&2
+          exit 1
+        fi
+        start_point="HEAD"
+      fi
+    fi
+    git_cmd=(worktree add --no-track -b "${branch}" "${dest_abs}" "${start_point}")
+  fi
+
+  if [[ "${dry_run}" -eq 1 ]]; then
+    echo "[dry-run] mkdir -p $(dirname -- "${dest_rel}")"
+    local display_cmd=("git" "-C" "work/${rel_repo}")
+    local arg
+    for arg in "${git_cmd[@]}"; do
+      if [[ "${arg}" == "${dest_abs}" ]]; then
+        display_cmd+=("${dest_rel}")
+      else
+        display_cmd+=("${arg}")
+      fi
+    done
+    echo "[dry-run] ${display_cmd[*]}"
+    echo "Worktree path: ${dest_rel}"
+    return 0
+  fi
+
+  mkdir -p "$(dirname -- "${dest_abs}")"
+  git -C "${repo_abs}" "${git_cmd[@]}"
+  echo "Created worktree: ${dest_rel}"
+}
+
+print_repo_worktrees() {
+  local repo_abs="$1"
+  local rel_repo="$2"
+  local no_prune="$3"
+  local show_header="$4"
+
+  if [[ "${no_prune}" -eq 0 ]]; then
+    git -C "${repo_abs}" worktree prune
+  fi
+
+  local line
+  local current_path=""
+  local current_branch=""
+  local current_bare=0
+  local current_detached=0
+  local printed=0
+
+  emit_entry() {
+    [[ -n "${current_path}" ]] || return 0
+    if [[ "${current_path}" == "${repo_abs}" ]]; then
+      return 0
+    fi
+    if [[ "${printed}" -eq 0 && "${show_header}" -eq 1 ]]; then
+      echo "work/${rel_repo}:"
+    fi
+    local display_path="${current_path}"
+    if [[ "${current_path}" == "${WORKSPACE_ROOT}/"* ]]; then
+      display_path="${current_path#"${WORKSPACE_ROOT}/"}"
+    fi
+    local branch_label="${current_branch}"
+    if [[ "${current_detached}" -eq 1 ]]; then
+      branch_label="(detached)"
+    elif [[ "${current_bare}" -eq 1 ]]; then
+      branch_label="(bare)"
+    fi
+    local dirty_label="clean"
+    if [[ -d "${current_path}" ]]; then
+      if [[ -n "$(git -C "${current_path}" status --porcelain 2>/dev/null || true)" ]]; then
+        dirty_label="dirty"
+      fi
+    else
+      dirty_label="missing"
+    fi
+    printf '  %s  [%s] (%s)\n' "${display_path}" "${branch_label}" "${dirty_label}"
+    printed=$((printed + 1))
+  }
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ -z "${line}" ]]; then
+      emit_entry
+      current_path=""
+      current_branch=""
+      current_bare=0
+      current_detached=0
+      continue
+    fi
+    case "${line}" in
+      "worktree "*)
+        current_path="$(normalize_path "${line#worktree }")"
+        ;;
+      "branch refs/heads/"*)
+        current_branch="${line#branch refs/heads/}"
+        ;;
+      "branch "*)
+        current_branch="${line#branch }"
+        ;;
+      "detached")
+        current_detached=1
+        ;;
+      "bare")
+        current_bare=1
+        ;;
+    esac
+  done < <(git -C "${repo_abs}" worktree list --porcelain)
+  emit_entry
+
+  REPO_WORKTREE_COUNT="${printed}"
+}
+
+cmd_list() {
+  local no_prune=0
+  local repo_input=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-prune)
+        no_prune=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        echo "Error: unknown option for list: $1" >&2
+        exit 1
+        ;;
+      *)
+        if [[ -z "${repo_input}" ]]; then
+          repo_input="$1"
+          shift
+        else
+          echo "Error: unexpected argument for list: $1" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+
+  require_git
+
+  local work_phys
+  work_phys="$(resolve_work_dir_phys)"
+  local worktrees_phys="${work_phys}/git-worktrees"
+
+  if [[ -n "${repo_input}" ]]; then
+    local repo_abs
+    repo_abs="$(resolve_primary_repo "${repo_input}")"
+    local rel_repo="${repo_abs#"${work_phys}/"}"
+    REPO_WORKTREE_COUNT=0
+    print_repo_worktrees "${repo_abs}" "${rel_repo}" "${no_prune}" 1
+    if [[ "${REPO_WORKTREE_COUNT}" -eq 0 ]]; then
+      echo "No linked worktrees for work/${rel_repo}."
+    fi
+    return 0
+  fi
+
+  if [[ ! -d "${work_phys}" ]]; then
+    echo "No linked worktrees found."
+    return 0
+  fi
+
+  local total=0
+  local repo_abs
+  while IFS= read -r repo_abs; do
+    [[ -n "${repo_abs}" ]] || continue
+    local rel_repo="${repo_abs#"${work_phys}/"}"
+    REPO_WORKTREE_COUNT=0
+    print_repo_worktrees "${repo_abs}" "${rel_repo}" "${no_prune}" 1
+    total=$((total + REPO_WORKTREE_COUNT))
+  done < <(find_primary_repos "${work_phys}" "${worktrees_phys}")
+
+  if [[ "${total}" -eq 0 ]]; then
+    echo "No linked worktrees found."
+  fi
+}
+
+cmd_remove() {
+  local force=0
+  local delete_branch=0
+  local dry_run=0
+  local wt_input=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force)
+        force=1
+        shift
+        ;;
+      --delete-branch)
+        delete_branch=1
+        shift
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        echo "Error: unknown option for remove: $1" >&2
+        exit 1
+        ;;
+      *)
+        if [[ -z "${wt_input}" ]]; then
+          wt_input="$1"
+          shift
+        else
+          echo "Error: unexpected argument for remove: $1" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+
+  if [[ -z "${wt_input}" ]]; then
+    echo "Error: remove requires <worktree-path>" >&2
+    exit 1
+  fi
+
+  require_git
+
+  local work_phys
+  work_phys="$(resolve_work_dir_phys)"
+  local worktrees_phys="${work_phys}/git-worktrees"
+
+  local wt_abs
+  if ! wt_abs="$(resolve_existing_dir "${wt_input}")"; then
+    echo "Error: worktree path does not exist: ${wt_input}" >&2
+    exit 1
+  fi
+
+  if [[ "${wt_abs}" != "${worktrees_phys}/"* ]]; then
+    echo "Error: remove only operates on worktrees inside work/git-worktrees/: ${wt_input}" >&2
+    exit 1
+  fi
+
+  if [[ ! -f "${wt_abs}/.git" ]]; then
+    echo "Error: not a linked Git worktree (missing .git file): ${wt_input}" >&2
+    exit 1
+  fi
+
+  local common_dir
+  common_dir="$(git -C "${wt_abs}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [[ -z "${common_dir}" ]]; then
+    common_dir="$(git -C "${wt_abs}" rev-parse --git-common-dir)"
+    if ! is_abs_path "${common_dir}"; then
+      common_dir="$(cd -- "${wt_abs}/${common_dir}" && pwd -P)"
+    fi
+  fi
+  common_dir="$(normalize_path "${common_dir}")"
+  local repo_abs
+  repo_abs="$(dirname -- "${common_dir}")"
+  local rel_repo="${repo_abs#"${work_phys}/"}"
+  local rel_wt="work/git-worktrees/${wt_abs#"${worktrees_phys}/"}"
+
+  local branch=""
+  if [[ "${delete_branch}" -eq 1 ]]; then
+    branch="$(git -C "${wt_abs}" symbolic-ref -q --short HEAD 2>/dev/null || true)"
+  fi
+
+  local remove_args=(worktree remove)
+  if [[ "${force}" -eq 1 ]]; then
+    remove_args+=(--force)
+  fi
+  remove_args+=("${wt_abs}")
+
+  if [[ "${dry_run}" -eq 1 ]]; then
+    if [[ "${force}" -eq 1 ]]; then
+      echo "[dry-run] git -C work/${rel_repo} worktree remove --force ${rel_wt}"
+    else
+      echo "[dry-run] git -C work/${rel_repo} worktree remove ${rel_wt}"
+    fi
+    echo "[dry-run] git -C work/${rel_repo} worktree prune"
+    if [[ "${delete_branch}" -eq 1 && -n "${branch}" ]]; then
+      if [[ "${force}" -eq 1 ]]; then
+        echo "[dry-run] git -C work/${rel_repo} branch -D ${branch}"
+      else
+        echo "[dry-run] git -C work/${rel_repo} branch -d ${branch}"
+      fi
+    fi
+    return 0
+  fi
+
+  git -C "${repo_abs}" "${remove_args[@]}"
+  git -C "${repo_abs}" worktree prune
+  cleanup_empty_worktree_parents "$(dirname -- "${wt_abs}")" "${worktrees_phys}"
+  echo "Removed worktree: ${rel_wt}"
+
+  if [[ "${delete_branch}" -eq 1 ]]; then
+    if [[ -z "${branch}" ]]; then
+      echo "Note: worktree was in detached HEAD state; no branch deleted."
+    elif [[ "${force}" -eq 1 ]]; then
+      git -C "${repo_abs}" branch -D "${branch}"
+    else
+      git -C "${repo_abs}" branch -d "${branch}"
+    fi
+  fi
+}
+
+cmd_prune() {
+  local dry_run=0
+  local repo_input=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        echo "Error: unknown option for prune: $1" >&2
+        exit 1
+        ;;
+      *)
+        if [[ -z "${repo_input}" ]]; then
+          repo_input="$1"
+          shift
+        else
+          echo "Error: unexpected argument for prune: $1" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+
+  require_git
+
+  local work_phys
+  work_phys="$(resolve_work_dir_phys)"
+  local worktrees_phys="${work_phys}/git-worktrees"
+
+  local prune_args=(worktree prune -v)
+  if [[ "${dry_run}" -eq 1 ]]; then
+    prune_args+=(--dry-run)
+  fi
+
+  if [[ -n "${repo_input}" ]]; then
+    local repo_abs
+    repo_abs="$(resolve_primary_repo "${repo_input}")"
+    git -C "${repo_abs}" "${prune_args[@]}"
+    return 0
+  fi
+
+  if [[ ! -d "${work_phys}" ]]; then
+    return 0
+  fi
+
+  local repo_abs
+  while IFS= read -r repo_abs; do
+    [[ -n "${repo_abs}" ]] || continue
+    local rel_repo="${repo_abs#"${work_phys}/"}"
+    local output
+    output="$(git -C "${repo_abs}" "${prune_args[@]}" 2>&1 || true)"
+    if [[ -n "${output}" ]]; then
+      echo "work/${rel_repo}:"
+      printf '%s\n' "${output}" | sed 's/^/  /'
+    fi
+  done < <(find_primary_repos "${work_phys}" "${worktrees_phys}")
+
+  if [[ "${dry_run}" -eq 0 && -d "${worktrees_phys}" ]]; then
+    find "${worktrees_phys}" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+  fi
+}
+
+if [[ $# -eq 0 ]]; then
+  usage >&2
+  exit 1
+fi
+
+SUBCOMMAND="$1"
+shift
+
+case "${SUBCOMMAND}" in
+  create)
+    cmd_create "$@"
+    ;;
+  list)
+    cmd_list "$@"
+    ;;
+  remove)
+    cmd_remove "$@"
+    ;;
+  prune)
+    cmd_prune "$@"
+    ;;
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  *)
+    echo "Error: unknown command: ${SUBCOMMAND}" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

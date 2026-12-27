@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+WORK_DIR="${WORKSPACE_ROOT}/work"
+
+DRY_RUN=0
+REPO_URL=""
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: bin/clone-repo [--dry-run] <git-url> [-- <git-clone-args>...]
+
+Clone a Git repository into work/<host>/<namespace>/<repo>.
+Supports HTTPS, HTTP, SSH URLs, git:// URLs, and SCP-style SSH remotes
+(including nested groups such as GitLab subgroups).
+
+Options:
+  --dry-run   Print target path and git command without cloning
+  -h, --help  Show this help message
+
+Examples:
+  bin/clone-repo https://github.com/org/repo.git
+  bin/clone-repo git@gitlab.example.com:group/subgroup/repo.git
+  bin/clone-repo git@github.com:org/repo.git -- --depth 1
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    -*)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if [[ -z "${REPO_URL}" ]]; then
+        REPO_URL="$1"
+        shift
+      else
+        echo "Error: unexpected argument: $1 (pass git clone flags after --)" >&2
+        usage >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+if [[ -z "${REPO_URL}" ]]; then
+  echo "Error: missing <git-url>" >&2
+  usage >&2
+  exit 1
+fi
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "Error: git is not installed. Run ./bin/check-env for setup instructions." >&2
+  exit 1
+fi
+
+parse_git_url() {
+  local raw="$1"
+  local authority=""
+  local repo_path=""
+
+  if [[ "${raw}" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*:// ]]; then
+    local without_scheme="${raw#*://}"
+    authority="${without_scheme%%/*}"
+    repo_path="${without_scheme#*/}"
+    if [[ "${repo_path}" == "${without_scheme}" ]]; then
+      repo_path=""
+    fi
+  elif [[ "${raw}" == *:* ]]; then
+    # SCP-style syntax: [user@]host:namespace/repo[.git]
+    authority="${raw%%:*}"
+    repo_path="${raw#*:}"
+  else
+    echo "Error: unsupported Git URL format: ${raw}" >&2
+    return 1
+  fi
+
+  local host="${authority##*@}"
+  # Strip optional port (and IPv6 brackets if present).
+  if [[ "${host}" == \[*\]* ]]; then
+    host="${host#\[}"
+    host="${host%%\]*}"
+  else
+    host="${host%%:*}"
+  fi
+  host="$(printf '%s' "${host}" | tr '[:upper:]' '[:lower:]')"
+
+  repo_path="${repo_path#/}"
+  repo_path="${repo_path%/}"
+  repo_path="${repo_path%.git}"
+
+  if [[ -z "${host}" || -z "${repo_path}" || "${repo_path}" != */* ]]; then
+    echo "Error: unable to determine host and namespace/repo from URL: ${raw}" >&2
+    return 1
+  fi
+
+  if [[ "${host}" == "git-worktrees" ]]; then
+    echo "Error: host 'git-worktrees' is reserved for work/git-worktrees/" >&2
+    return 1
+  fi
+
+  # Guard against path traversal segments escaping work/.
+  if [[ "/${repo_path}/" == *"/../"* || "/${repo_path}/" == *"/./"* || "${host}" == *".."* ]]; then
+    echo "Error: unsafe path segment in URL: ${raw}" >&2
+    return 1
+  fi
+
+  printf '%s/%s\n' "${host}" "${repo_path}"
+}
+
+REL_TARGET="$(parse_git_url "${REPO_URL}")"
+DEST_DIR="${WORK_DIR}/${REL_TARGET}"
+
+if [[ -e "${DEST_DIR}" ]]; then
+  echo "Error: destination already exists: work/${REL_TARGET}" >&2
+  exit 1
+fi
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+  echo "[dry-run] mkdir -p work/$(dirname -- "${REL_TARGET}")"
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    echo "[dry-run] git clone ${EXTRA_ARGS[*]} -- ${REPO_URL} work/${REL_TARGET}"
+  else
+    echo "[dry-run] git clone -- ${REPO_URL} work/${REL_TARGET}"
+  fi
+  exit 0
+fi
+
+mkdir -p "$(dirname -- "${DEST_DIR}")"
+CLONE_TARGET="${DEST_DIR}"
+case "$(uname -s)" in
+  CYGWIN*|MINGW*|MSYS*)
+    CLONE_TARGET="$(cygpath -m "${DEST_DIR}")"
+    ;;
+esac
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  git clone "${EXTRA_ARGS[@]}" -- "${REPO_URL}" "${CLONE_TARGET}"
+else
+  git clone -- "${REPO_URL}" "${CLONE_TARGET}"
+fi

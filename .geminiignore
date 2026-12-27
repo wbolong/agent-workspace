@@ -1,0 +1,27 @@
+# Gemini CLI file filtering when respectGitIgnore is disabled in .gemini/settings.json.
+.git/
+tmp/
+.local/
+personal/memory/
+.DS_Store
+node_modules/
+dist/
+build/
+target/
+__pycache__/
+.venv/
+venv/
+
+# Exclude local secret and credential files from default context and search
+.env
+.env.local
+.env.*.local
+.gemini/.env
+.claude/settings.local.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+!.env.example
+!.env.sample
+!.env.template

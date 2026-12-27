@@ -1,0 +1,10 @@
+# Enforce LF line endings for cross-platform consistency.
+* text=auto eol=lf
+
+# Shell scripts must keep LF endings to run cleanly under bash.
+bin/* text eol=lf
+*.sh text eol=lf
+
+# Windows batch scripts require CRLF endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf

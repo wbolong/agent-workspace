@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MIN_NODE_MAJOR=18
+SKIP_MEMORY=0
+
+usage() {
+  cat <<'EOF'
+Usage: bin/check-env [options]
+
+Check required tools and Git configuration for agent-workspace.
+Reports actionable fix commands without modifying system files or ~/.gitconfig.
+
+Options:
+  --skip-memory  Skip Node.js and npm checks required for workspace memory MCP
+  -h, --help     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-memory)
+      SKIP_MEMORY=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+errors=0
+warnings=0
+os_name="$(uname -s)"
+
+is_windows() {
+  case "${os_name}" in
+    CYGWIN*|MINGW*|MSYS*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ok() {
+  echo "[ok]   $1"
+}
+
+warn() {
+  echo "[warn] $1"
+  warnings=$((warnings + 1))
+}
+
+fail() {
+  echo "[fail] $1" >&2
+  errors=$((errors + 1))
+}
+
+hint() {
+  echo "       -> $1" >&2
+}
+
+check_git() {
+  if ! command -v git >/dev/null 2>&1; then
+    fail "git is not installed"
+    if [[ "${os_name}" == "Darwin" ]]; then
+      hint "Install with: xcode-select --install  (or: brew install git)"
+    elif is_windows; then
+      hint "Install Git for Windows: winget install Git.Git"
+    else
+      hint "Install git using your system package manager (e.g., sudo apt install -y git)"
+    fi
+    return
+  fi
+
+  ok "git: $(git --version)"
+
+  local git_name
+  git_name="$(git config --get user.name || true)"
+  if [[ -n "${git_name}" ]]; then
+    ok "git user.name: ${git_name}"
+  else
+    fail "git user.name is not configured"
+    hint "Configure with: git config --global user.name \"Your Name\""
+  fi
+
+  local git_email
+  git_email="$(git config --get user.email || true)"
+  if [[ -n "${git_email}" ]]; then
+    ok "git user.email: ${git_email}"
+  else
+    fail "git user.email is not configured"
+    hint "Configure with: git config --global user.email \"you@example.com\""
+  fi
+}
+
+check_node_for_memory() {
+  if [[ "${SKIP_MEMORY}" -eq 1 ]]; then
+    echo "[skip] Node.js and npm checks (--skip-memory)"
+    return
+  fi
+
+  if ! command -v node >/dev/null 2>&1; then
+    fail "node (>= ${MIN_NODE_MAJOR}) is not installed (required for workspace memory MCP)"
+    if [[ "${os_name}" == "Darwin" ]]; then
+      hint "Install with: brew install node  (or use nvm / fnm)"
+    elif is_windows; then
+      hint "Install Node.js ${MIN_NODE_MAJOR}+: winget install OpenJS.NodeJS.LTS  (or use fnm / nvm-windows)"
+    else
+      hint "Install Node.js ${MIN_NODE_MAJOR}+ via nvm, fnm, or your package manager"
+    fi
+  else
+    local node_version node_major
+    node_version="$(node -v)"
+    node_major="${node_version#v}"
+    node_major="${node_major%%.*}"
+    if [[ "${node_major}" =~ ^[0-9]+$ ]] && (( node_major >= MIN_NODE_MAJOR )); then
+      ok "node: ${node_version}"
+    else
+      fail "node ${node_version} is below minimum required version v${MIN_NODE_MAJOR}"
+      hint "Upgrade to Node.js ${MIN_NODE_MAJOR}+ (e.g., nvm install --lts)"
+    fi
+  fi
+
+  if ! command -v npm >/dev/null 2>&1; then
+    fail "npm is not installed (required to build workspace memory MCP)"
+    hint "Install Node.js with npm included"
+  else
+    ok "npm: v$(npm -v)"
+  fi
+
+  local missing_build_tools=()
+  if is_windows; then
+    if ! command -v cl >/dev/null 2>&1; then
+      command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || missing_build_tools+=("cl/gcc")
+      command -v make >/dev/null 2>&1 || missing_build_tools+=("make")
+    fi
+    command -v python3 >/dev/null 2>&1 || command -v python >/dev/null 2>&1 || missing_build_tools+=("python")
+    if [[ ${#missing_build_tools[@]} -gt 0 ]]; then
+      warn "optional native build tools missing (${missing_build_tools[*]}): needed only if better-sqlite3 compiles from source"
+      echo "       -> Install Visual Studio Build Tools (Desktop development with C++) if build fails"
+    else
+      ok "native build toolchain available"
+    fi
+  else
+    command -v cc >/dev/null 2>&1 || missing_build_tools+=("cc")
+    command -v make >/dev/null 2>&1 || missing_build_tools+=("make")
+    command -v python3 >/dev/null 2>&1 || missing_build_tools+=("python3")
+    if [[ ${#missing_build_tools[@]} -gt 0 ]]; then
+      warn "optional native build tools missing (${missing_build_tools[*]}): needed only if better-sqlite3 compiles from source"
+      if [[ "${os_name}" == "Darwin" ]]; then
+        echo "       -> Install Xcode Command Line Tools if build fails: xcode-select --install"
+      else
+        echo "       -> Install build tools if build fails (e.g., sudo apt install -y build-essential python3)"
+      fi
+    else
+      ok "native build toolchain: cc, make, python3"
+    fi
+  fi
+}
+
+check_recommended_tools() {
+  if command -v rg >/dev/null 2>&1; then
+    ok "rg: $(rg --version | head -n 1)"
+  else
+    warn "rg (ripgrep) is not installed (recommended for fast workspace search)"
+    if [[ "${os_name}" == "Darwin" ]]; then
+      echo "       -> Install with: brew install ripgrep"
+    elif is_windows; then
+      echo "       -> Install with: winget install BurntSushi.ripgrep.MSVC"
+    else
+      echo "       -> Install ripgrep via your system package manager"
+    fi
+  fi
+
+  if is_windows; then
+    local bash_path
+    bash_path="$(command -v bash || true)"
+    if [[ "${bash_path}" == *"/system32/bash"* || "${bash_path}" == *"/System32/bash"* ]]; then
+      warn "PATH resolves 'bash' to WSL launcher (${bash_path}); prefer Git Bash for bin/ scripts"
+    fi
+  fi
+
+  local detected_agents=()
+  for cli in claude gemini cursor agy; do
+    if command -v "${cli}" >/dev/null 2>&1; then
+      detected_agents+=("${cli}")
+    fi
+  done
+  if [[ ${#detected_agents[@]} -gt 0 ]]; then
+    ok "detected agent CLIs: ${detected_agents[*]}"
+  else
+    echo "[info] no supported agent CLIs detected in PATH (claude, gemini, cursor, agy)"
+  fi
+}
+
+check_git
+check_node_for_memory
+check_recommended_tools
+
+echo "Environment check summary: ${errors} errors, ${warnings} warnings."
+if (( errors > 0 )); then
+  exit 1
+fi

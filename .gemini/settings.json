@@ -1,0 +1,16 @@
+{
+  "context": {
+    "fileName": ["AGENTS.md", "AGENTS.local.md"],
+    "fileFiltering": {
+      "respectGitIgnore": false,
+      "respectGeminiIgnore": true
+    }
+  },
+  "mcpServers": {
+    "workspace-memory": {
+      "command": "bash",
+      "args": ["./bin/mcp-memory"],
+      "cwd": "."
+    }
+  }
+}

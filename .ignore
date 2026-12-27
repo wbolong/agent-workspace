@@ -1,0 +1,23 @@
+# Ripgrep and Claude Code respect .gitignore; re-enable local workspace areas for search.
+!personal/
+!personal/**
+!work/
+!work/**
+
+tmp/
+.local/
+personal/memory/
+
+# Keep secrets and credentials out of default search results
+.env
+.env.local
+.env.*.local
+.gemini/.env
+.claude/settings.local.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+!.env.example
+!.env.sample
+!.env.template

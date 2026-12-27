@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+SERVER_ENTRY="${WORKSPACE_ROOT}/.local/mcp-memory-sqlite/dist/mcp.js"
+MEMORY_DIR="${WORKSPACE_ROOT}/personal/memory"
+DB_PATH="${MEMORY_DIR}/memory.db"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "Error: node is not installed in PATH." >&2
+  exit 1
+fi
+
+if [[ ! -f "${SERVER_ENTRY}" ]]; then
+  echo "Error: workspace memory server is not built (${SERVER_ENTRY})." >&2
+  echo "Run ./bin/setup-memory from ${WORKSPACE_ROOT} first." >&2
+  exit 1
+fi
+
+mkdir -p "${MEMORY_DIR}"
+case "$(uname -s)" in
+  CYGWIN*|MINGW*|MSYS*)
+    exec node "$(cygpath -m "${SERVER_ENTRY}")" "$(cygpath -m "${DB_PATH}")" "$@"
+    ;;
+  *)
+    exec node "${SERVER_ENTRY}" "${DB_PATH}" "$@"
+    ;;
+esac

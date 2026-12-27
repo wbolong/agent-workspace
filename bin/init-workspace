@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+TEMPLATE_DIR="${WORKSPACE_ROOT}/lib/templates/personal"
+PERSONAL_DIR="${WORKSPACE_ROOT}/personal"
+
+DRY_RUN=0
+FORCE=0
+SKIP_MEMORY=0
+
+usage() {
+  cat <<'EOF'
+Usage: bin/init-workspace [options]
+
+Check required environment tools and Git identity, initialize local workspace
+directories (personal/, work/, tmp/), populate missing starter files in
+personal/ from lib/templates/personal/, wire local instruction references to
+personal/AGENTS.md (symlinks on macOS/Linux, import files on Windows), sync
+shared and local skills across tool directories, and install/wire the local
+SQLite workspace memory MCP server.
+
+Options:
+  --dry-run      Show planned actions without modifying the filesystem
+  --force        Overwrite existing starter files, local instruction refs, and memory configs
+  --skip-memory  Skip workspace memory MCP installation and Node.js/npm checks
+  -h, --help     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    --skip-memory)
+      SKIP_MEMORY=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -x "${SCRIPT_DIR}/check-env" ]]; then
+  check_args=()
+  if [[ "${SKIP_MEMORY}" -eq 1 ]]; then
+    check_args+=(--skip-memory)
+  fi
+  if [[ ${#check_args[@]} -gt 0 ]]; then
+    "${SCRIPT_DIR}/check-env" "${check_args[@]}"
+  else
+    "${SCRIPT_DIR}/check-env"
+  fi
+fi
+
+if [[ ! -d "${TEMPLATE_DIR}" ]]; then
+  echo "Error: template directory not found: ${TEMPLATE_DIR}" >&2
+  exit 1
+fi
+
+created_dirs=0
+created_files=0
+created_links=0
+overwritten_files=0
+skipped_files=0
+
+is_windows() {
+  case "$(uname -s)" in
+    CYGWIN*|MINGW*|MSYS*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_dir() {
+  local dir_path="$1"
+  if [[ -d "${dir_path}" ]]; then
+    return
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] mkdir -p ${dir_path#"${WORKSPACE_ROOT}/"}"
+  else
+    mkdir -p "${dir_path}"
+    echo "created dir:  ${dir_path#"${WORKSPACE_ROOT}/"}"
+  fi
+  created_dirs=$((created_dirs + 1))
+}
+
+ensure_dir "${PERSONAL_DIR}"
+ensure_dir "${WORKSPACE_ROOT}/work"
+ensure_dir "${WORKSPACE_ROOT}/tmp"
+
+while IFS= read -r -d '' src_dir; do
+  rel_dir="${src_dir#"${TEMPLATE_DIR}"}"
+  rel_dir="${rel_dir#/}"
+  if [[ -n "${rel_dir}" ]]; then
+    ensure_dir "${PERSONAL_DIR}/${rel_dir}"
+  fi
+done < <(find "${TEMPLATE_DIR}" -type d -print0)
+
+while IFS= read -r -d '' src_file; do
+  rel_file="${src_file#"${TEMPLATE_DIR}/"}"
+  dest_file="${PERSONAL_DIR}/${rel_file}"
+  dest_rel="${dest_file#"${WORKSPACE_ROOT}/"}"
+
+  if [[ -e "${dest_file}" && "${FORCE}" -eq 0 ]]; then
+    skipped_files=$((skipped_files + 1))
+    continue
+  fi
+
+  if [[ -e "${dest_file}" && "${FORCE}" -eq 1 ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] overwrite ${dest_rel}"
+    else
+      cp "${src_file}" "${dest_file}"
+      echo "overwritten:  ${dest_rel}"
+    fi
+    overwritten_files=$((overwritten_files + 1))
+  else
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] copy ${dest_rel}"
+    else
+      mkdir -p "$(dirname -- "${dest_file}")"
+      cp "${src_file}" "${dest_file}"
+      echo "created file: ${dest_rel}"
+    fi
+    created_files=$((created_files + 1))
+  fi
+done < <(find "${TEMPLATE_DIR}" -type f -print0)
+
+ensure_symlink() {
+  local link_path="$1"
+  local target="$2"
+  local link_rel="${link_path#"${WORKSPACE_ROOT}/"}"
+  local parent_dir
+  parent_dir="$(dirname -- "${link_path}")"
+
+  if [[ -L "${link_path}" ]]; then
+    local current_target
+    current_target="$(readlink "${link_path}")"
+    if [[ "${current_target}" == "${target}" ]]; then
+      skipped_files=$((skipped_files + 1))
+      return
+    fi
+  fi
+
+  if [[ -e "${link_path}" || -L "${link_path}" ]]; then
+    if [[ "${FORCE}" -eq 0 ]]; then
+      echo "skipped link: ${link_rel} (already exists; pass --force to replace)"
+      skipped_files=$((skipped_files + 1))
+      return
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] ln -sf ${target} ${link_rel}"
+    else
+      ensure_dir "${parent_dir}"
+      ln -sf "${target}" "${link_path}"
+      echo "updated link: ${link_rel} -> ${target}"
+    fi
+    overwritten_files=$((overwritten_files + 1))
+    return
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ ! -d "${parent_dir}" ]]; then
+      echo "[dry-run] mkdir -p ${parent_dir#"${WORKSPACE_ROOT}/"}"
+      created_dirs=$((created_dirs + 1))
+    fi
+    echo "[dry-run] ln -s ${target} ${link_rel}"
+  else
+    ensure_dir "${parent_dir}"
+    ln -s "${target}" "${link_path}"
+    echo "created link: ${link_rel} -> ${target}"
+  fi
+  created_links=$((created_links + 1))
+}
+
+ensure_import_file() {
+  local file_path="$1"
+  local content="$2"
+  local file_rel="${file_path#"${WORKSPACE_ROOT}/"}"
+  local parent_dir
+  parent_dir="$(dirname -- "${file_path}")"
+
+  if [[ -f "${file_path}" && ! -L "${file_path}" ]]; then
+    local existing_content
+    existing_content="$(cat "${file_path}")"
+    if [[ "${existing_content}" == "${content}" ]]; then
+      skipped_files=$((skipped_files + 1))
+      return
+    fi
+  fi
+
+  if [[ -e "${file_path}" || -L "${file_path}" ]]; then
+    if [[ "${FORCE}" -eq 0 ]]; then
+      echo "skipped file: ${file_rel} (already exists; pass --force to replace)"
+      skipped_files=$((skipped_files + 1))
+      return
+    fi
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] overwrite ${file_rel} (${content})"
+    else
+      ensure_dir "${parent_dir}"
+      # Remove first so replacing a legacy symlink never overwrites personal/AGENTS.md.
+      rm -f "${file_path}"
+      printf '%s\n' "${content}" > "${file_path}"
+      echo "overwritten:  ${file_rel}"
+    fi
+    overwritten_files=$((overwritten_files + 1))
+    return
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ ! -d "${parent_dir}" ]]; then
+      echo "[dry-run] mkdir -p ${parent_dir#"${WORKSPACE_ROOT}/"}"
+      created_dirs=$((created_dirs + 1))
+    fi
+    echo "[dry-run] create ${file_rel} (${content})"
+  else
+    ensure_dir "${parent_dir}"
+    printf '%s\n' "${content}" > "${file_path}"
+    echo "created file: ${file_rel}"
+  fi
+  created_files=$((created_files + 1))
+}
+
+if is_windows; then
+  ensure_import_file "${WORKSPACE_ROOT}/CLAUDE.local.md" "@personal/AGENTS.md"
+  ensure_import_file "${WORKSPACE_ROOT}/AGENTS.local.md" "@personal/AGENTS.md"
+else
+  ensure_symlink "${WORKSPACE_ROOT}/CLAUDE.local.md" "personal/AGENTS.md"
+  ensure_symlink "${WORKSPACE_ROOT}/AGENTS.local.md" "personal/AGENTS.md"
+  ensure_symlink "${WORKSPACE_ROOT}/.agents/rules/local.md" "../../personal/AGENTS.md"
+fi
+
+echo "Summary: ${created_dirs} dirs created, ${created_files} files created, ${created_links} links created, ${overwritten_files} overwritten, ${skipped_files} skipped."
+
+if [[ -x "${SCRIPT_DIR}/sync-skills" ]]; then
+  sync_args=()
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    sync_args+=(--dry-run)
+  fi
+  if [[ "${FORCE}" -eq 1 ]]; then
+    sync_args+=(--force)
+  fi
+  if [[ ${#sync_args[@]} -gt 0 ]]; then
+    "${SCRIPT_DIR}/sync-skills" "${sync_args[@]}"
+  else
+    "${SCRIPT_DIR}/sync-skills"
+  fi
+fi
+
+if [[ "${SKIP_MEMORY}" -eq 0 && -x "${SCRIPT_DIR}/setup-memory" ]]; then
+  memory_args=()
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    memory_args+=(--dry-run)
+  fi
+  if [[ "${FORCE}" -eq 1 ]]; then
+    memory_args+=(--force)
+  fi
+  if [[ ${#memory_args[@]} -gt 0 ]]; then
+    "${SCRIPT_DIR}/setup-memory" "${memory_args[@]}"
+  else
+    "${SCRIPT_DIR}/setup-memory"
+  fi
+fi

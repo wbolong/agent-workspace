@@ -1,0 +1,29 @@
+# Re-enable local workspace areas and synced skills for Cursor indexing.
+!personal/
+!personal/**
+!work/
+!work/**
+!.agents/skills/
+!.agents/skills/**
+!.cursor/rules/local.mdc
+
+# Exclude duplicate skill mount directories, local tooling, memory DB, and temporary files
+.claude/skills/
+.gemini/skills/
+.local/
+personal/memory/
+tmp/
+
+# Exclude local secret and credential files from Cursor indexing
+.env
+.env.local
+.env.*.local
+.gemini/.env
+.claude/settings.local.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+!.env.example
+!.env.sample
+!.env.template

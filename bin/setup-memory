@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WORKSPACE_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+LOCAL_DIR="${WORKSPACE_ROOT}/.local"
+INSTALL_DIR="${LOCAL_DIR}/mcp-memory-sqlite"
+SERVER_ENTRY="${INSTALL_DIR}/dist/mcp.js"
+STATS_ENTRY="${INSTALL_DIR}/dist/stats.js"
+NATIVE_BINDING="${INSTALL_DIR}/dist/better_sqlite3.node"
+MEMORY_DIR="${WORKSPACE_ROOT}/personal/memory"
+WRAPPER_CMD="${WORKSPACE_ROOT}/bin/mcp-memory"
+REPO_URL="${MCP_MEMORY_REPO_URL:-https://github.com/wbolong/mcp-memory-sqlite.git}"
+REPO_REF="${MCP_MEMORY_REF:-}"
+SERVER_NAME="workspace-memory"
+
+DRY_RUN=0
+FORCE=0
+UPDATE=0
+CONFIG_ONLY=0
+
+usage() {
+  cat <<'EOF'
+Usage: bin/setup-memory [options]
+
+Install and build wbolong/mcp-memory-sqlite locally under .local/mcp-memory-sqlite/,
+create personal/memory/, and wire local untracked MCP configurations for
+Claude Code, Cursor, and Antigravity. Gemini CLI uses the shared entry in
+.gemini/settings.json.
+
+Options:
+  --dry-run      Show planned actions without modifying the filesystem
+  --force        Rebuild server and overwrite conflicting workspace-memory entries
+  --update       Pull latest upstream commits and rebuild the server
+  --config-only  Only create personal/memory/ and wire local MCP config files
+  -h, --help     Show this help message
+
+Environment overrides:
+  MCP_MEMORY_REPO_URL  Custom Git URL for mcp-memory-sqlite
+  MCP_MEMORY_REF       Optional branch, tag, or commit to check out
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    --update)
+      UPDATE=1
+      shift
+      ;;
+    --config-only)
+      CONFIG_ONLY=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+is_windows() {
+  case "$(uname -s)" in
+    CYGWIN*|MINGW*|MSYS*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+require_runtime() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: node (>= 18) is required. Run ./bin/check-env for details." >&2
+    exit 1
+  fi
+  local node_major
+  node_major="$(node -v)"
+  node_major="${node_major#v}"
+  node_major="${node_major%%.*}"
+  if ! [[ "${node_major}" =~ ^[0-9]+$ ]] || (( node_major < 18 )); then
+    echo "Error: node $(node -v) is below v18. Run ./bin/check-env for details." >&2
+    exit 1
+  fi
+  if [[ "${CONFIG_ONLY}" -eq 0 ]]; then
+    if ! command -v git >/dev/null 2>&1; then
+      echo "Error: git is required to install mcp-memory-sqlite." >&2
+      exit 1
+    fi
+    if ! command -v npm >/dev/null 2>&1; then
+      echo "Error: npm is required to build mcp-memory-sqlite." >&2
+      exit 1
+    fi
+  fi
+}
+
+is_build_complete() {
+  [[ -f "${SERVER_ENTRY}" && -f "${STATS_ENTRY}" && -f "${NATIVE_BINDING}" ]]
+}
+
+install_or_build_server() {
+  if [[ "${CONFIG_ONLY}" -eq 1 ]]; then
+    echo "skipped build: --config-only specified"
+    return
+  fi
+
+  if is_build_complete && [[ "${FORCE}" -eq 0 && "${UPDATE}" -eq 0 ]]; then
+    echo "skipped build: .local/mcp-memory-sqlite/dist artifacts already exist"
+    return
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ ! -d "${INSTALL_DIR}" ]]; then
+      echo "[dry-run] mkdir -p .local"
+      echo "[dry-run] git clone ${REPO_URL} .local/mcp-memory-sqlite"
+    elif [[ "${UPDATE}" -eq 1 ]]; then
+      echo "[dry-run] git -C .local/mcp-memory-sqlite pull --ff-only"
+    fi
+    if [[ -n "${REPO_REF}" ]]; then
+      echo "[dry-run] git -C .local/mcp-memory-sqlite checkout ${REPO_REF}"
+    fi
+    echo "[dry-run] (cd .local/mcp-memory-sqlite && bash ./build.sh)"
+    return
+  fi
+
+  mkdir -p "${LOCAL_DIR}"
+
+  if [[ ! -d "${INSTALL_DIR}" ]]; then
+    echo "cloning:      ${REPO_URL} -> .local/mcp-memory-sqlite"
+    git clone "${REPO_URL}" "${INSTALL_DIR}"
+  elif [[ "${UPDATE}" -eq 1 ]]; then
+    if [[ ! -d "${INSTALL_DIR}/.git" ]]; then
+      echo "Error: .local/mcp-memory-sqlite exists and is not a Git repository." >&2
+      exit 1
+    fi
+    echo "updating:     .local/mcp-memory-sqlite"
+    git -C "${INSTALL_DIR}" remote set-url origin "${REPO_URL}"
+    git -C "${INSTALL_DIR}" pull --ff-only
+  fi
+
+  if [[ -n "${REPO_REF}" ]]; then
+    git -C "${INSTALL_DIR}" fetch --tags --quiet || true
+    git -C "${INSTALL_DIR}" checkout "${REPO_REF}"
+  fi
+
+  echo "building:     .local/mcp-memory-sqlite"
+  (
+    cd "${INSTALL_DIR}"
+    bash ./build.sh
+  )
+
+  if ! is_build_complete; then
+    echo "Error: build completed but expected dist artifacts are missing under ${INSTALL_DIR}/dist." >&2
+    exit 1
+  fi
+}
+
+ensure_memory_dir() {
+  if [[ -d "${MEMORY_DIR}" ]]; then
+    return
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[dry-run] mkdir -p personal/memory"
+  else
+    mkdir -p "${MEMORY_DIR}"
+    echo "created dir:  personal/memory"
+  fi
+}
+
+# Safely merge only mcpServers["workspace-memory"] so other user-configured MCP servers stay intact.
+merge_mcp_json() {
+  local target_rel="$1"
+  local target_abs="${WORKSPACE_ROOT}/${target_rel}"
+  local node_target_abs="${target_abs}"
+  local is_win="0"
+  local node_server_entry="${SERVER_ENTRY}"
+  local node_db_path="${MEMORY_DIR}/memory.db"
+  local display_target="${WRAPPER_CMD}"
+
+  if is_windows; then
+    is_win="1"
+    node_target_abs="$(cygpath -m "${target_abs}")"
+    node_server_entry="$(cygpath -m "${SERVER_ENTRY}")"
+    node_db_path="$(cygpath -m "${MEMORY_DIR}/memory.db")"
+    display_target="node ${node_server_entry} ${node_db_path}"
+  fi
+
+  node - "${node_target_abs}" "${target_rel}" "${SERVER_NAME}" "${WRAPPER_CMD}" "${DRY_RUN}" "${FORCE}" "${is_win}" "${node_server_entry}" "${node_db_path}" "${display_target}" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+
+const [targetAbs, targetRel, serverName, wrapperCmd, dryRunRaw, forceRaw, isWinRaw, serverEntry, dbPath, displayTarget] = process.argv.slice(2);
+const dryRun = dryRunRaw === "1";
+const force = forceRaw === "1";
+const isWin = isWinRaw === "1";
+const desiredEntry = isWin
+  ? { command: "node", args: [serverEntry, dbPath] }
+  : { command: wrapperCmd };
+
+let data = {};
+let exists = fs.existsSync(targetAbs);
+
+if (exists) {
+  const raw = fs.readFileSync(targetAbs, "utf8");
+  if (raw.trim().length > 0) {
+    try {
+      data = JSON.parse(raw);
+    } catch (err) {
+      console.error(`Error: ${targetRel} contains invalid JSON (${err.message}). Fix it manually before re-running.`);
+      process.exit(1);
+    }
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      console.error(`Error: ${targetRel} root value must be a JSON object.`);
+      process.exit(1);
+    }
+  }
+}
+
+if (data.mcpServers !== undefined && (typeof data.mcpServers !== "object" || data.mcpServers === null || Array.isArray(data.mcpServers))) {
+  console.error(`Error: mcpServers in ${targetRel} must be a JSON object.`);
+  process.exit(1);
+}
+
+const existingServers = data.mcpServers || {};
+const currentEntry = existingServers[serverName];
+
+if (currentEntry !== undefined && JSON.stringify(currentEntry) === JSON.stringify(desiredEntry)) {
+  console.log(`skipped cfg:  ${targetRel} (${serverName} already configured)`);
+  process.exit(0);
+}
+
+if (currentEntry !== undefined && !force) {
+  console.log(`skipped cfg:  ${targetRel} (${serverName} differs; pass --force to replace)`);
+  process.exit(0);
+}
+
+const action = exists ? "update" : "create";
+if (dryRun) {
+  console.log(`[dry-run] ${action} ${targetRel} (${serverName} -> ${displayTarget})`);
+  process.exit(0);
+}
+
+data.mcpServers = {
+  ...existingServers,
+  [serverName]: desiredEntry,
+};
+
+fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
+fs.writeFileSync(targetAbs, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+console.log(`${exists ? "updated cfg: " : "created cfg: "} ${targetRel}`);
+NODE
+}
+
+write_antigravity_plugin() {
+  local plugin_rel=".agents/plugins/${SERVER_NAME}"
+  local manifest_rel="${plugin_rel}/plugin.json"
+  local manifest_abs="${WORKSPACE_ROOT}/${manifest_rel}"
+  local desired_manifest
+  desired_manifest=$(printf '{\n  "name": "%s",\n  "description": "Local SQLite workspace memory MCP server stored in personal/memory/memory.db"\n}\n' "${SERVER_NAME}")
+
+  if [[ -f "${manifest_abs}" ]]; then
+    if [[ "$(cat "${manifest_abs}")" == "${desired_manifest%$'\n'}" ]]; then
+      echo "skipped cfg:  ${manifest_rel} (already configured)"
+    elif [[ "${FORCE}" -eq 0 ]]; then
+      echo "skipped cfg:  ${manifest_rel} (already exists; pass --force to replace)"
+    elif [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] update ${manifest_rel}"
+    else
+      printf '%s' "${desired_manifest}" > "${manifest_abs}"
+      echo "updated cfg:  ${manifest_rel}"
+    fi
+  else
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      echo "[dry-run] create ${manifest_rel}"
+    else
+      mkdir -p "${WORKSPACE_ROOT}/${plugin_rel}"
+      printf '%s' "${desired_manifest}" > "${manifest_abs}"
+      echo "created cfg:  ${manifest_rel}"
+    fi
+  fi
+
+  merge_mcp_json "${plugin_rel}/mcp_config.json"
+}
+
+require_runtime
+install_or_build_server
+ensure_memory_dir
+
+merge_mcp_json ".mcp.json"
+merge_mcp_json ".cursor/mcp.json"
+write_antigravity_plugin
+
+echo "Memory setup complete. Database path: personal/memory/memory.db"
+echo "Note: Gemini CLI uses the shared workspace-memory entry in .gemini/settings.json."
+if is_windows; then
+  echo "Windows note: .gemini/settings.json invokes 'bash ./bin/mcp-memory'. Ensure Git Bash resolves before WSL's system32\\bash.exe if you use Gemini CLI."
+fi
